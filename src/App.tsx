@@ -46,7 +46,7 @@ import {
   readBackupFile,
   mergeBackup,
   migrateBackup,
-  rotateBackup,
+  clearRetiredBackupCopies,
   validateBackup,
   validateContractionRecord,
 } from './lib/backup';
@@ -297,6 +297,9 @@ export default function App() {
   // Separate timestamp for re-alert tracking (10-minute repeat interval)
   const lastAlertAtRef = useRef<number>(0);
   const lastAnnouncedMinuteRef = useRef<number>(0);
+
+  // Remove in-app backup copies written by older builds (see lib/backup.ts).
+  useEffect(() => { clearRetiredBackupCopies(); }, []);
 
   // Check for data integrity issues surfaced by validateStoredData on load.
   // If the primary was corrupted but shadow restored, show the recovery toast.
@@ -863,9 +866,7 @@ export default function App() {
       journey,
     });
     try {
-      if (!await downloadBackup(data)) return false;
-      rotateBackup(data);
-      return true;
+      return await downloadBackup(data);
     } catch {
       toast.error('Could not export the backup. Please try again.');
       return false;
