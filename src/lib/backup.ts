@@ -345,39 +345,19 @@ export function mergeBackup(
   return { contractions, sessions, people, exams, checklist };
 }
 
-// ---- Backup rotation (localStorage) ----
+// ---- Retired in-app backup copies ----
 
-const BACKUP_KEYS = [
+// Older builds copied every exported backup into localStorage (last 3 kept).
+// Nothing ever read them back; they used storage quota and kept records the
+// person had since deleted. Remove any that are left.
+const RETIRED_BACKUP_KEYS = [
   'contraction-tracker:backup:1',
   'contraction-tracker:backup:2',
   'contraction-tracker:backup:3',
 ] as const;
 
-/** Rotate and persist a new backup snapshot. Keeps last 3. */
-export function rotateBackup(data: BackupData): void {
-  // Shift 1→2, 2→3, 3 dropped, then write to slot 1
-  try {
-    // Read existing backups
-    const existing = BACKUP_KEYS.map((k) => {
-      try { return localStorage.getItem(k); } catch { return null; }
-    });
-    // Rotate
-    try { localStorage.setItem(BACKUP_KEYS[2], existing[1] ?? ''); } catch { /* ignore */ }
-    try { localStorage.setItem(BACKUP_KEYS[1], existing[0] ?? ''); } catch { /* ignore */ }
-    try { localStorage.setItem(BACKUP_KEYS[0], JSON.stringify(data)); } catch { /* ignore */ }
-  } catch { /* quota */ }
-}
-
-/** Load the most recent rotated backup from localStorage. */
-export function loadLatestBackup(): BackupData | null {
-  for (const key of BACKUP_KEYS) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (validateBackup(parsed)) return migrateBackup(parsed);
-      }
-    } catch { /* ignore */ }
+export function clearRetiredBackupCopies(): void {
+  for (const key of RETIRED_BACKUP_KEYS) {
+    try { localStorage.removeItem(key); } catch { /* storage unavailable */ }
   }
-  return null;
 }
