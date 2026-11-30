@@ -123,6 +123,9 @@ export function initSync(
   channel.onmessage = (e: MessageEvent<SyncMessage>) => {
     const { hash, payload } = e.data;
     if (!payload || (payload.type !== 'contractions' && payload.type !== 'current') || typeof hash !== 'string') return;
+    // Remember what we just received so the state effect it triggers does
+    // not send the same payload straight back to the other tabs.
+    lastBroadcastHash[payload.type] = hash;
     if (payload.type === 'contractions') {
       if (!Array.isArray(payload.contractions)) return;
       onContractions(payload.contractions);

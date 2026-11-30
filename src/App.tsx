@@ -239,7 +239,11 @@ export default function App() {
 
   // Preserve existing stored choices; calm is Olive Night, cool is Olive Day.
   const [themeVariant, setThemeVariant] = useState<'calm' | 'cool'>(() => {
-    return (localStorage.getItem('contraction-tracker:theme') as 'calm' | 'cool') || 'calm';
+    try {
+      return localStorage.getItem('contraction-tracker:theme') === 'cool' ? 'cool' : 'calm';
+    } catch {
+      return 'calm';
+    }
   });
 
   useEffect(() => {
@@ -281,8 +285,11 @@ export default function App() {
 
   // Onboarding tooltip steps: null = dismissed, 0/1/2 = step
   const [onboardingStep, setOnboardingStep] = useState<number | null>(() => {
-    const seen = localStorage.getItem('contraction-tracker:onboarding-seen');
-    return seen ? null : 0;
+    try {
+      return localStorage.getItem('contraction-tracker:onboarding-seen') ? null : 0;
+    } catch {
+      return 0;
+    }
   });
 
   const undo = useUndo();
@@ -416,18 +423,16 @@ export default function App() {
     return () => { mounted = false; };
   }, []);
 
-  // Backup current timer to IndexedDB every 5s while it is running.
+  // Back up the running timer to IndexedDB whenever it changes.
   // This guards against localStorage wipe (iOS tab kill, quota pressure).
+  // The record does not change while the timer runs, so one write is enough.
   useEffect(() => {
     if (!recoveryLoaded || pendingRestore) return;
     if (!current || current.end) {
       clearCurrentFromIdb().catch(() => {});
       return;
     }
-    const id = setInterval(() => {
-      saveCurrentToIdb(current).catch(() => {});
-    }, 5_000);
-    return () => clearInterval(id);
+    saveCurrentToIdb(current).catch(() => {});
   }, [current, recoveryLoaded, pendingRestore]);
 
   // BroadcastChannel sync — keep other tabs up to date when data changes
@@ -438,17 +443,18 @@ export default function App() {
     );
   }, [dismissUndo]);
 
-  // Save to localStorage + mirror to IndexedDB on every change.
+  // Save each piece of state to localStorage only when that piece changes.
+  // broadcastContractions/broadcastCurrent dedupe by content hash (see
+  // lib/sync.ts), so no isReceiving() guard is needed here.
   useEffect(() => {
     if (!recoveryLoaded) return;
     save(STORAGE_KEY, { contractions, savedAt: new Date().toISOString() });
-    void autoBackup(contractions, current);
-    // The broadcast function itself dedupes via the hash LRU (see
-    // lib/sync.ts) — no need for an isReceiving() guard at the call
-    // site. The old queueMicrotask-based counter was broken (it
-    // decremented before React's useEffect ran) so the guard never
-    // actually fired; it was dead code.
     broadcastContractions(contractions);
+  }, [contractions, recoveryLoaded]);
+  // One IndexedDB mirror write per change of either piece.
+  useEffect(() => {
+    if (!recoveryLoaded) return;
+    void autoBackup(contractions, current);
   }, [contractions, current, recoveryLoaded]);
   useEffect(() => {
     if (!recoveryLoaded) return;
@@ -458,9 +464,8 @@ export default function App() {
   useEffect(() => {
     if (!recoveryLoaded) return;
     save(SESSION_KEY, current);
-    void autoBackup(contractions, current);
     broadcastCurrent(current);
-  }, [current, contractions, recoveryLoaded]);
+  }, [current, recoveryLoaded]);
 
   useEffect(() => {
     const running = current && !current.end ? current.start : null;
@@ -1196,7 +1201,7 @@ export default function App() {
           themeVariant={themeVariant}
           setThemeVariant={(v) => {
             setThemeVariant(v);
-            localStorage.setItem('contraction-tracker:theme', v);
+            try { localStorage.setItem('contraction-tracker:theme', v); } catch { /* ignore */ }
           }}
           hour12={hour12}
           setHour12={(v) => {

@@ -26,7 +26,8 @@ export default function Onboarding({ onDismiss }: Props) {
   const [step, setStep] = useState(0);
 
   const handleDismiss = () => {
-    localStorage.setItem('contraction-tracker:onboarding-seen', '1');
+    // Storage can be full or blocked; never trap the person on this screen.
+    try { localStorage.setItem('contraction-tracker:onboarding-seen', '1'); } catch { /* ignore */ }
     onDismiss();
   };
 
