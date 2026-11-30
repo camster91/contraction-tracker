@@ -66,7 +66,7 @@ Olive is not designed for use by children under 13. We do not collect data from 
 
 You own your data. At any time, you can:
 
-- **Delete all data** by deleting items in the app, uninstalling it, or clearing app storage from your device settings. Remove any exported files separately from the locations or apps where you saved or sent them.
+- **Delete on-device records** by deleting items in Olive, uninstalling it, or clearing its local storage. Exported files and older backups may still contain those records. Remove copies separately from the destinations or backup accounts where they were saved.
 - **Export your data** as a JSON backup file at any time.
 - **Request help** through the support channel listed below.
 

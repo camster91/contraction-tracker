@@ -26,3 +26,9 @@ test('privacy page reflects local-only records and intentional file exports', as
   const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
   expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
 });
+
+test('bundled privacy page does not claim in-app deletion removes every copy', async ({ page }) => {
+  await page.goto('/privacy/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('body')).not.toContainText('complete deletion');
+  await expect(page.locator('body')).toContainText('Exported files and older backups may still contain those records.');
+});
