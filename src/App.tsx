@@ -6,15 +6,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Plus,
-  Trash2,
   AlertTriangle,
-  Pencil,
   X,
-  Check,
   Volume2,
   VolumeX,
   Undo2,
-  Tag,
   PictureInPicture2,
   ChevronDown,
   Cog,
@@ -22,7 +18,6 @@ import {
 } from 'lucide-react';
 import {
   type Contraction,
-  COMMON_TAGS,
   allTags,
   buildCareSummary,
   durationSeconds,
@@ -41,10 +36,8 @@ import {
 import { load, save, commitLocalStorageBatch, uid, isQuotaExceeded, clearQuotaExceeded } from './lib/storage';
 import { autoBackup, autoBackupJourney, loadAutoBackup, saveCurrentToIdb, clearCurrentFromIdb, loadCurrentBackup } from './lib/idb';
 import {
-  buildBackup,
   downloadBackup,
   readBackupFile,
-  mergeBackup,
   migrateBackup,
   clearRetiredBackupCopies,
   validateBackup,
@@ -88,7 +81,10 @@ import SettingsSheet from './components/SettingsSheet';
 import HospitalSheet from './components/HospitalSheet';
 import ViewSessionModal from './components/ViewSessionModal';
 import ActiveLaborBanner from './components/ActiveLaborBanner';
-import PainLocationPicker from './components/PainLocationPicker';
+import ContractionEditForm from './components/ContractionEditForm';
+import ContractionRow from './components/ContractionRow';
+import { usePictureInPicture } from './hooks/usePictureInPicture';
+import { collectBackup, planBackupImport } from './lib/backupImport';
 import ToastHost from './components/ToastHost';
 import { toast } from './lib/toast';
 import {
@@ -96,13 +92,9 @@ import {
   sessionDisplayName,
   getSessions,
   getActiveSessionId,
-  getPeople,
   migrateContractionsToSessions,
   type Session,
-  type Person,
 } from './lib/sessions';
-import { getChecklist, type ChecklistItem } from './lib/checklist';
-import { getExams, type CervicalExam } from './lib/hospital';
 import Onboarding from './components/Onboarding';
 import { BrandWordmark } from './components/Brand';
 import TagFilter from './components/TagFilter';
@@ -111,7 +103,6 @@ import JourneySheet from './components/JourneySheet';
 import {
   getJourney,
   getJourneyAsync,
-  mergeJourney,
   saveJourney,
   updateJourneyPhase,
   type JourneyDocument,
@@ -170,9 +161,6 @@ export default function App() {
     previousTimer.current = current;
   }, [current]);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [timingDraft, setTimingDraft] = useState<Contraction | null>(null);
-  const [intensityDraft, setIntensityDraft] = useState<string>('');
-  const [noteDraft, setNoteDraft] = useState<string>('');
   const [muted, setMutedState] = useState<boolean>(() => load<boolean>(MUTED_KEY, false));
   const [bigText, setBigTextState] = useState<boolean>(() => isBigText());
   const [muteSchedule, setMuteScheduleState] = useState<MuteSchedule>(() => getMuteSchedule());
@@ -180,7 +168,6 @@ export default function App() {
   const [carePlan, setCarePlanState] = useState<CarePlan>(() => getCarePlan());
   const [journey, setJourney] = useState<JourneyDocument>(() => getJourney());
   const [tagFilter, setTagFilter] = useState<string | null>(null);
-  const [tagsDraft, setTagsDraft] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [manualShareText, setManualShareText] = useState<string | null>(null);
@@ -234,8 +221,6 @@ export default function App() {
     setReturnToJourney(false);
   };
 
-  // Pain location draft (edit panel)
-  const [painLocationsDraft, setPainLocationsDraft] = useState<string[]>([]);
 
   // Preserve existing stored choices; calm is Olive Night, cool is Olive Day.
   const [themeVariant, setThemeVariant] = useState<'calm' | 'cool'>(() => {
@@ -639,137 +624,13 @@ export default function App() {
     };
   }, []);
 
-  // The PiP draw loop outlives the render that started it, so it reads live
-  // state from this ref instead of the closure (which would go stale after
-  // Start/Stop while the window is open).
-  const pipStateRef = useRef({ current, sessionContractions, carePlan });
-  pipStateRef.current = { current, sessionContractions, carePlan };
-  const [pipOpen, setPipOpen] = useState(false);
+  const { canUsePip, pipOpen, togglePip: handleEnterPip } = usePictureInPicture({ current, sessionContractions, carePlan });
 
-  const canUsePip = !Capacitor.isNativePlatform() && !!document.pictureInPictureEnabled;
-  const handleEnterPip = async () => {
-    if (!canUsePip) return;
-    let rafId: number | null = null;
-    let video: HTMLVideoElement | null = null;
-    const cleanup = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = null;
-      setPipOpen(false);
-      try { video?.srcObject && (video.srcObject as MediaStream).getTracks().forEach(t => t.stop()); } catch { /* ignore */ }
-      video = null;
-    };
-    try {
-      // If we already have a PiP window open, exit
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-        return;
-      }
-      // Create a canvas, render the timer to it, then PiP via a video element
-      const canvas = document.createElement('canvas');
-      canvas.width = 400;
-      canvas.height = 120;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      // Live-render the timer into the canvas while PiP is open.
-      // Display adapts to the current state so the window is never blank:
-      //   - Active contraction: huge MM:SS countdown, rose tint
-      //   - Between contractions: "since last" gap (the most important number)
-      //   - Saved care-plan reminder: amber background, reminder text
-      const draw = () => {
-        if (!ctx) return;
-        const { current, sessionContractions, carePlan } = pipStateRef.current;
-        const inProgress = current && !current.end;
-        const carePlanMatch = isCarePlanPattern(sessionContractions, carePlan, Date.now());
-        // Background — amber when the saved reminder matches, otherwise dark plum
-        ctx.fillStyle = carePlanMatch ? '#3a2410' : '#26382C';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        // Top status row
-        ctx.fillStyle = carePlanMatch ? '#fbbf24' : '#E8AD8B';
-        ctx.font = '500 14px Inter, system-ui, sans-serif';
-        ctx.textAlign = 'left';
-        ctx.fillText(
-          carePlanMatch ? 'CARE-PLAN REMINDER' : (inProgress ? 'CONTRACTION' : 'SINCE LAST'),
-          20, 28,
-        );
-        // Big number — different per state
-        ctx.fillStyle = carePlanMatch ? '#fef3c7' : '#F5F1E7';
-        ctx.font = '64px Fraunces, Georgia, serif';
-        ctx.textAlign = 'center';
-        let bigText = '0:00';
-        if (inProgress) {
-          bigText = formatDuration(durationSeconds(current!, Date.now()));
-        } else {
-          const gap = secondsSinceLastFinish(sessionContractions, Date.now());
-          if (gap !== null) bigText = formatDuration(gap);
-        }
-        ctx.fillText(bigText, canvas.width / 2, 84);
-        // Subtitle for the since-last case
-        if (!inProgress && !carePlanMatch) {
-          const finished = sessionContractions.filter((c) => c.end);
-          if (finished.length > 0) {
-            ctx.fillStyle = '#B8C5A2';
-            ctx.font = '500 11px Inter, system-ui, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(`${finished.length} contraction${finished.length === 1 ? '' : 's'} so far`, canvas.width / 2, 105);
-          }
-        }
-        rafId = requestAnimationFrame(draw);
-      };
-      draw();
-      // Create a video from canvas stream
-      const stream = canvas.captureStream(30);
-      video = document.createElement('video');
-      video.srcObject = stream;
-      video.muted = true;
-      video.playsInline = true;
-      await video.play();
-      await video.requestPictureInPicture();
-      setPipOpen(true);
-      // Stop the rAF loop and free the stream once PiP closes.
-      video.addEventListener('leavepictureinpicture', cleanup, { once: true });
-    } catch {
-      cleanup();
-    }
-  };
-
-  const handleSaveEdit = () => {
-    if (!editingId) return;
-    // Number('abc') returns NaN, and Math.max(1, NaN) === NaN. That NaN
-    // would propagate into localStorage and silently break later code
-    // that does `c.intensity > 5`. Number.isFinite gates the parse.
-    const n = Number(intensityDraft);
-    const intensity =
-      intensityDraft && Number.isFinite(n) ? Math.max(1, Math.min(10, n)) : null;
-    const note = noteDraft.trim();
-    // De-dupe tags and strip empty
-    const cleanTags = Array.from(new Set(tagsDraft.filter(Boolean)));
-    const next = contractions.map((c) => (c.id === editingId
-        ? {
-            ...c,
-            start: timingDraft?.id === c.id ? timingDraft.start : c.start,
-            end: timingDraft?.id === c.id ? timingDraft.end : c.end,
-            intensity,
-            note: note || undefined,
-            tags: cleanTags.length ? cleanTags : undefined,
-            painLocations: painLocationsDraft.length ? painLocationsDraft : undefined,
-          }
-        : c));
-    if (!commitRecording(next)) return;
+  // Edit drafts live in ContractionEditForm; a failed save keeps the form open.
+  const handleSaveEdit = (updated: Contraction): boolean => {
+    if (!commitRecording(contractions.map((c) => (c.id === updated.id ? updated : c)))) return false;
     setEditingId(null);
-    setTimingDraft(null);
-    setIntensityDraft('');
-    setNoteDraft('');
-    setTagsDraft([]);
-    setPainLocationsDraft([]);
-  };
-  const handleCancelEdit = () => {
-    // Recording is already saved by Stop. Cancel only abandons the edit draft.
-    setEditingId(null);
-    setTimingDraft(null);
-    setIntensityDraft('');
-    setNoteDraft('');
-    setTagsDraft([]);
-    setPainLocationsDraft([]);
+    return true;
   };
 
   const handleDelete = (id: string) => {
@@ -790,10 +651,6 @@ export default function App() {
     if (!commitRecording(entry.contractions, entry.current)) return;
     // Close any open edit panel that referenced a now-restored entry
     setEditingId(null);
-    setTimingDraft(null);
-    setIntensityDraft('');
-    setNoteDraft('');
-    setTagsDraft([]);
     undo.dismiss();
   };
 
@@ -845,26 +702,7 @@ export default function App() {
 
   // ---- Backup export ----
   const handleExportBackup = async () => {
-    const sessions = getSessions();
-    const people = getPeople();
-    // Dynamically import to avoid circular deps and use proper ESM types
-    const exams: Record<string, unknown[]> = {};
-    for (const s of sessions) {
-      exams[s.id] = getExams(s.id);
-    }
-    const checklists: Record<string, unknown[]> = {};
-    for (const s of sessions) {
-      checklists[s.id] = getChecklist(s.id);
-    }
-    const data = buildBackup({
-      contractions,
-      current,
-      sessions,
-      people,
-      exams,
-      checklists,
-      journey,
-    });
+    const data = collectBackup(contractions, current, journey);
     try {
       return await downloadBackup(data);
     } catch {
@@ -884,51 +722,11 @@ export default function App() {
         return;
       }
       const migrated = migrateBackup(parsed, new Date().toISOString(), journey.profile.id);
-      // Build existing maps using proper types. Previously these
-      // were Map<string, { id: string }> with `as never[]` casts on
-      // the write-back. The casts hid real type errors — if the merged
-      // data shape was wrong, TS couldn't catch it. Using Person/
-      // CervicalExam/ChecklistItem means TS will check both the read
-      // and the write.
-      const allPeople = getPeople();
-      const existingContractions = new Map<string, Contraction>(contractions.map((c) => [c.id, c]));
-      const liveSessions = getSessions();
-      const existingSessions = new Map<string, Session>(liveSessions.map((s) => [s.id, s]));
-      const existingPeople = new Map<string, Person>(allPeople.map((p) => [p.id, p]));
-      const existingExams = new Map<string, Map<string, CervicalExam>>();
-      const existingChecklists = new Map<string, Map<string, ChecklistItem>>();
-
-      for (const s of liveSessions) {
-        existingExams.set(s.id, new Map(getExams(s.id).map((x) => [x.id, x])));
-      }
-      for (const s of liveSessions) {
-        existingChecklists.set(s.id, new Map(getChecklist(s.id).map((i) => [i.id, i])));
-      }
-
-      const result = mergeBackup(migrated, {
-        contractions: existingContractions,
-        sessions: existingSessions,
-        people: existingPeople,
-        exams: existingExams,
-        checklists: existingChecklists,
-      });
-
-      const nextContractions = [...existingContractions.values()];
-      const nextSessions = [...existingSessions.values()];
-      const nextPeople = [...existingPeople.values()];
-      const nextJourney = mergeJourney(journey, migrated.journey);
-      const entries = [
-        { key: STORAGE_KEY, value: JSON.stringify({ contractions: nextContractions }), shadow: true },
-        { key: 'contraction-tracker:sessions', value: JSON.stringify(nextSessions), shadow: true },
-        { key: 'contraction-tracker:people', value: JSON.stringify(nextPeople), shadow: true },
-        { key: 'olive:journey:v1', value: JSON.stringify(nextJourney), shadow: true },
-      ];
-      for (const [sid, exams] of existingExams) entries.push({ key: `contraction-tracker:cervical-exams:${sid}`, value: JSON.stringify([...exams.values()]), shadow: true });
-      for (const [sid, items] of existingChecklists) entries.push({ key: `contraction-tracker:checklist:${sid}`, value: JSON.stringify([...items.values()]), shadow: true });
-      if (!commitLocalStorageBatch(entries)) throw new Error('Storage could not save this backup. Your previous data has been retained.');
-      setContractions(nextContractions);
-      setSessions(nextSessions);
-      setJourney(nextJourney);
+      const plan = planBackupImport(migrated, contractions, journey);
+      if (!commitLocalStorageBatch(plan.entries)) throw new Error('Storage could not save this backup. Your previous data has been retained.');
+      setContractions(plan.contractions);
+      setSessions(plan.sessions);
+      setJourney(plan.journey);
       const importedTimer = migrated.current as Contraction | null;
       if (!current && importedTimer && typeof importedTimer.id === 'string' && !importedTimer.end &&
           Number.isFinite(Date.parse(importedTimer.start)) && Date.parse(importedTimer.start) <= Date.now()) {
@@ -937,7 +735,7 @@ export default function App() {
       }
       setBackupError(null);
       toast.success(
-        `Imported ${pluralContraction(result.contractions)}, ${result.sessions} ${result.sessions === 1 ? 'session' : 'sessions'}, ${result.people} ${result.people === 1 ? 'contact' : 'contacts'}, ${result.exams} ${result.exams === 1 ? 'exam' : 'exams'}.`,
+        `Imported ${pluralContraction(plan.result.contractions)}, ${plan.result.sessions} ${plan.result.sessions === 1 ? 'session' : 'sessions'}, ${plan.result.people} ${plan.result.people === 1 ? 'contact' : 'contacts'}, ${plan.result.exams} ${plan.result.exams === 1 ? 'exam' : 'exams'}.`,
         { duration: 5000 },
       );
     } catch (err) {
@@ -949,25 +747,7 @@ export default function App() {
 
   // ---- Send via share (Web Share API with file) ----
   const handleSendVia = async () => {
-    const sessions = getSessions();
-    const people = getPeople();
-    const exams: Record<string, unknown[]> = {};
-    for (const s of sessions) {
-      exams[s.id] = getExams(s.id);
-    }
-    const checklists: Record<string, unknown[]> = {};
-    for (const s of sessions) {
-      checklists[s.id] = getChecklist(s.id);
-    }
-    const data = buildBackup({
-      contractions,
-      current,
-      sessions,
-      people,
-      exams,
-      checklists,
-      journey,
-    });
+    const data = collectBackup(contractions, current, journey);
     if (Capacitor.isNativePlatform()) {
       try { await downloadBackup(data); }
       catch { toast.error('Could not share the backup. Please try again.'); }
@@ -1259,7 +1039,6 @@ export default function App() {
               setActiveId(id);
               setTagFilter(null);
               setEditingId(null);
-              setTimingDraft(null);
               setShowSessions(false);
             }}
             onClose={() => setShowSessions(false)}
@@ -1565,213 +1344,26 @@ export default function App() {
                 const chronologicalIndex = finished.findIndex((item) => item.id === c.id);
                 const interval = chronologicalIndex > 0 ? intervalSeconds(finished[chronologicalIndex - 1], c) : null;
                 const isEditing = editingId === c.id;
-                const editable = isEditing && timingDraft?.id === c.id ? timingDraft : c;
                 return (
                   <li
                     key={c.id}
                     className="rounded-2xl border border-ink-200/30 bg-gradient-to-br from-ink-100/[0.04] to-transparent px-4 py-5 overflow-hidden"
                   >
                     {isEditing ? (
-                      <div className="space-y-2.5 animate-fade-in">
-                        <div className="grid grid-cols-2 gap-3">
-                          <label className="text-xs text-ink-300">
-                            Start time
-                            <div className="mt-1 min-h-11 flex items-center">
-                              <input
-                                type="time"
-                                step="1"
-                                value={editable.start ? `${String(new Date(editable.start).getHours()).padStart(2,'0')}:${String(new Date(editable.start).getMinutes()).padStart(2,'0')}:${String(new Date(editable.start).getSeconds()).padStart(2,'0')}` : ''}
-                                onChange={(e) => {
-                                  const changed = withClockTime(editable, 'start', e.target.value);
-                                  if (!changed) { toast.error('Start must be before the end, within four hours, and not in the future.'); return; }
-                                  setTimingDraft({ ...editable, ...changed });
-                                }}
-                                className="font-display text-sm font-medium text-ink-50 bg-transparent border-none outline-none focus:underline focus:text-rose-300 w-[6.5rem] pr-0 tabular-nums cursor-pointer"
-                                aria-label="Edit start time"
-                              />
-                            </div>
-                          </label>
-                          <label className="text-xs text-ink-300">
-                            End time
-                            <div className="mt-1 min-h-11 flex items-center">
-                              <input
-                                type="time"
-                                step="1"
-                                value={editable.end ? `${String(new Date(editable.end).getHours()).padStart(2,'0')}:${String(new Date(editable.end).getMinutes()).padStart(2,'0')}:${String(new Date(editable.end).getSeconds()).padStart(2,'0')}` : ''}
-                                onChange={(e) => {
-                                  const changed = withClockTime(editable, 'end', e.target.value);
-                                  if (!changed) { toast.error('End must be after the start, within four hours, and not in the future.'); return; }
-                                  setTimingDraft({ ...editable, ...changed });
-                                }}
-                                className="font-display text-sm font-medium text-ink-300 bg-transparent border-none outline-none focus:underline focus:text-rose-300 w-[6.5rem] pr-0 tabular-nums cursor-pointer"
-                                aria-label="Edit end time"
-                              />
-                            </div>
-                          </label>
-                        </div>
-
-                        <div className="flex items-center justify-between">
-                          <div className="font-display text-base font-medium">
-                            {formatClock(editable.start)} · {formatDuration(durationSeconds(editable, now))}
-                          </div>
-                        </div>
-                        {/* Quick-adjust end time — for when you stopped late */}
-                        <div className="flex items-center gap-1.5 text-xs text-ink-500">
-                          <span>Stop was late?</span>
-                          {[-5, -10, -15, -30].map((sec) => (
-                            <button
-                              key={sec}
-                              disabled={!withEndOffset(editable, sec)}
-                              onClick={() => {
-                                const target = timingDraft;
-                                if (!target || !target.end) return;
-                                const changed = withEndOffset(target, sec);
-                                if (!changed) { toast.error('That adjustment would create an invalid duration.'); return; }
-                                setTimingDraft({ ...target, ...changed });
-                              }}
-                              className="px-2 py-0.5 rounded-full border border-ink-300/30 text-ink-400 active:bg-rose-300/10 active:text-rose-300 active:border-rose-300/40 transition-colors"
-                            >
-                              {sec}s
-                            </button>
-                          ))}
-                        </div>
-                        <details className="rounded-xl border border-ink-200/20 p-3">
-                          <summary className="min-h-11 cursor-pointer text-sm text-ink-200 flex items-center">Optional details</summary>
-                          <div className="space-y-3 pt-2">
-                        <div className="flex items-center gap-3">
-                          <label className="text-sm uppercase tracking-[0.15em] text-ink-400 font-semibold">
-                            Intensity
-                          </label>
-                          <div className="flex gap-1.5 flex-wrap">
-                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                              <button
-                                key={n}
-                                onClick={() => setIntensityDraft(intensityDraft === String(n) ? '' : String(n))}
-                                className={`w-10 h-10 rounded-full text-[13px] font-semibold transition-colors min-w-[40px] min-h-[40px] ${
-                                  intensityDraft === String(n)
-                                    ? 'bg-rose-300 text-plum-950 ring-2 ring-rose-200 ring-offset-2 ring-offset-plum-950'
-                                    : 'bg-ink-100/10 text-ink-300 active:bg-ink-100/20'
-                                }`}
-                                aria-label={`Intensity ${n}`}
-                                aria-pressed={intensityDraft === String(n)}
-                                title={intensityDraft === String(n) ? `${n} of 10 — tap to clear` : `Set intensity to ${n}`}
-                              >
-                                {n}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        {/* Quick-tag chips — tap to toggle inclusion on this contraction */}
-                        <div className="flex flex-wrap gap-1.5">
-                          {COMMON_TAGS.map((t) => {
-                            const active = tagsDraft.includes(t);
-                            return (
-                              <button
-                                key={t}
-                                aria-pressed={active}
-                                onClick={() =>
-                                  setTagsDraft((cur) =>
-                                    active ? cur.filter((x) => x !== t) : [...cur, t],
-                                  )
-                                }
-                                className={`text-sm uppercase tracking-wider px-3 py-2 rounded-full font-semibold transition-colors flex items-center gap-1 ${
-                                  active
-                                    ? 'bg-rose-300/20 text-rose-200 border border-rose-300/40'
-                                    : 'bg-ink-100/5 text-ink-300 border border-ink-200/30 active:bg-ink-100/10'
-                                }`}
-                              >
-                                <Tag className="w-2.5 h-2.5" />
-                                {t}
-                              </button>
-                            );
-                          })}
-                          {tagsDraft
-                            .filter((t) => !COMMON_TAGS.includes(t as (typeof COMMON_TAGS)[number]))
-                            .map((t) => (
-                              <button
-                                key={t}
-                                onClick={() => setTagsDraft((cur) => cur.filter((x) => x !== t))}
-                                className="text-xs uppercase tracking-wider px-2.5 py-1.5 rounded-full font-semibold bg-rose-300/20 text-rose-200 border border-rose-300/40 transition-colors flex items-center gap-1"
-                              >
-                                <Tag className="w-2.5 h-2.5" />
-                                {t}
-                              </button>
-                            ))}
-                        </div>
-                        {/* Pain location picker */}
-                        <PainLocationPicker
-                          selected={painLocationsDraft}
-                          onChange={setPainLocationsDraft}
-                        />
-                        <input
-                          type="text"
-                          aria-label="Note (optional)"
-                          placeholder="Note (optional)"
-                          value={noteDraft}
-                          onChange={(e) => setNoteDraft(e.target.value)}
-                          className="w-full bg-ink-100/5 border border-ink-200/30 rounded-xl px-3 py-2 text-base text-ink-50 placeholder-ink-400 focus:outline-none focus:border-rose-300/50"
-                        />
-                          </div>
-                        </details>
-                        <div className="flex gap-2">
-                          <button
-                            onClick={handleSaveEdit}
-                            className="flex-1 bg-rose-300 active:bg-rose-400 text-plum-950 rounded-xl py-2.5 text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                          >
-                            <Check className="w-4 h-4" strokeWidth={2.5} />
-                            Save
-                          </button>
-                          <button
-                            onClick={handleCancelEdit}
-                            className="flex-1 bg-ink-100/5 border border-ink-200/30 active:bg-ink-100/10 text-ink-200 rounded-xl py-2.5 text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                          >
-                            <X className="w-4 h-4" strokeWidth={2.5} />
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
+                      <ContractionEditForm
+                        contraction={c}
+                        now={now}
+                        onSave={handleSaveEdit}
+                        onCancel={() => setEditingId(null)}
+                      />
                     ) : (
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-baseline gap-2 flex-wrap">
-                            {c.source === 'manual' && <span className="text-xs text-ink-300">Manual</span>}
-                            <span className="text-sm text-ink-200 tabular-nums">{formatClock(c.start)} – {formatClock(c.end!)}</span>
-                            <span className="text-sm text-ink-300">Duration <strong className="font-display text-xl font-medium text-rose-300 tabular-nums">{formatDuration(dur)}</strong></span>
-                          </div>
-                          <div className="text-xs text-ink-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                            {c.intensity ? (
-                              <span>intensity {c.intensity}/10</span>
-                            ) : null}
-                            {interval !== null && (
-                              <span>Spacing {formatDuration(interval)} · start to start</span>
-                            )}
-                            {c.note && <span className="truncate">— {c.note}</span>}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-0.5 ml-2">
-                          <button
-                            onClick={() => {
-                              setEditingId(c.id);
-                              setTimingDraft({ ...c });
-                              setIntensityDraft(c.intensity?.toString() ?? '');
-                              setNoteDraft(c.note ?? '');
-                              setTagsDraft(c.tags ?? []);
-                              setPainLocationsDraft(c.painLocations ?? []);
-                            }}
-                            className="min-w-11 min-h-11 p-2 text-ink-300 active:text-rose-300 transition-colors"
-                            aria-label="Edit"
-                          >
-                            <Pencil className="w-4 h-4" strokeWidth={1.5} />
-                          </button>
-                          <button
-                            onClick={() => handleDelete(c.id)}
-                            className="min-w-11 min-h-11 p-2 text-ink-300 active:text-rose-300 transition-colors"
-                            aria-label="Delete"
-                          >
-                            <Trash2 className="w-4 h-4" strokeWidth={1.5} />
-                          </button>
-                        </div>
-                      </div>
+                      <ContractionRow
+                        contraction={c}
+                        durationSeconds={dur}
+                        intervalSeconds={interval}
+                        onEdit={() => setEditingId(c.id)}
+                        onDelete={() => handleDelete(c.id)}
+                      />
                     )}
                   </li>
                 );
