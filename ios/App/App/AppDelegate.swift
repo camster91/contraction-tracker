@@ -34,7 +34,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     // WebKit persists localStorage under Library. Exclude the parent directory,
     // and Documents for any future local files, without deleting user records.
     // Reapply on lifecycle transitions because file operations can reset flags.
-    private func excludePrivateRecordsFromDeviceBackup() {
+    // Also called from SceneDelegate: under the scene life cycle iOS no longer
+    // calls the AppDelegate foreground/background methods.
+    func excludePrivateRecordsFromDeviceBackup() {
         let manager = FileManager.default
         for directory in [FileManager.SearchPathDirectory.libraryDirectory, .documentDirectory] {
             do {
